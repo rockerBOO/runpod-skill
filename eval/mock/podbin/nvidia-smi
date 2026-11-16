@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+echo "NVIDIA-SMI 570.00 (mock)   Driver Version: 570.00   CUDA Version: 12.8"
+echo "GPU 0: NVIDIA GeForce RTX 3070 (mock)  8192MiB"

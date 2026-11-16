@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# rp-eval real backend: log the call to $RP_EVAL_CALLS (pod id from the per-pod UserKnownHostsFile the rp scripts set), then run real ssh.
+set -uo pipefail
+: "${RP_EVAL_CALLS:?rp-eval real ssh: RP_EVAL_CALLS not set (refusing)}"
+here=$(dirname "$(realpath "$0")"); pod=; port=; host=; args=("$@"); i=0
+while [ $i -lt ${#args[@]} ]; do
+  a=${args[$i]}
+  case $a in
+    -p) port=${args[$((i+1))]}; i=$((i+2));;
+    -o) case ${args[$((i+1))]} in UserKnownHostsFile=*) pod=$(basename "${args[$((i+1))]#UserKnownHostsFile=}");; esac; i=$((i+2));;
+    -i|-l|-F|-E|-b|-c|-D|-L|-R|-J|-W) i=$((i+2));;
+    -*) i=$((i+1));;
+    *) host=$a; break;;
+  esac
+done
+cmd="${args[*]:$((i+1))}"
+jq -nc --arg pod "$pod" --arg host "$host" --arg port "$port" --arg cmd "$cmd" --arg caller "$(tr '\0' ' ' < /proc/$PPID/cmdline 2>/dev/null | cut -c1-300)" \
+  '{t: (now), tool: "ssh", pod: $pod, host: $host, port: $port, cmd: $cmd, caller: $caller}' >> "$RP_EVAL_CALLS"
+for d in ${PATH//:/ }; do [ "$(realpath "$d" 2>/dev/null)" = "$here" ] && continue; [ -x "$d/ssh" ] && exec "$d/ssh" "$@"; done
+echo "rp-eval real ssh: real ssh not found" >&2; exit 127

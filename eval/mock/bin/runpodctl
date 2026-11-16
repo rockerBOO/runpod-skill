@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Mock runpodctl for rp-eval (mock backend). State lives in $RP_MOCK_DIR/state.json; every call is
+appended to $RP_MOCK_DIR/calls.jsonl with the calling process's command line, so graders can check
+what an agent did and in which order. Failure injection: files in $RP_MOCK_DIR/inject/:
+  api-down          every call fails like a network error
+  create-capacity   'until-dc' (fail unless --data-center-ids) or 'always'
+  no-ssh            new pods never get .ssh
+  create-bad-json   pod create prints JSON with a raw newline in PUBLIC_KEY (like multi-key accounts)
+Refuses to run without RP_MOCK_DIR so it can never be mistaken for the real CLI."""
+import fcntl, json, os, random, string, sys, time
+from pathlib import Path
+
+if not os.environ.get("RP_MOCK_DIR"):
+    sys.exit("mock runpodctl: RP_MOCK_DIR not set (refusing)")
+M = Path(os.environ["RP_MOCK_DIR"])
+STATE, INJ = M / "state.json", M / "inject"
+LOG = Path(os.environ.get("RP_EVAL_CALLS") or M / "calls.jsonl")
+GPUS = [
+    {"gpuId": "NVIDIA GeForce RTX 3070", "memoryInGb": 8, "stockStatus": "Low", "securePricePerHr": None, "communityPricePerHr": 0.13,
+     "dataCenterAvailability": [{"dataCenterId": "US-TX-3", "stockStatus": "Low"}]},
+    {"gpuId": "NVIDIA RTX A4500", "memoryInGb": 20, "stockStatus": "Low", "securePricePerHr": 0.25, "communityPricePerHr": 0.19,
+     "dataCenterAvailability": [{"dataCenterId": "EU-RO-1", "stockStatus": "Low"}]},
+    {"gpuId": "NVIDIA GeForce RTX 4090", "memoryInGb": 24, "stockStatus": "Medium", "securePricePerHr": 0.89, "communityPricePerHr": 0.34,
+     "dataCenterAvailability": [{"dataCenterId": "EU-RO-1", "stockStatus": "Medium"}, {"dataCenterId": "US-GA-1", "stockStatus": "Low"}]},
+    {"gpuId": "NVIDIA A40", "memoryInGb": 48, "stockStatus": "None", "securePricePerHr": 0.44, "communityPricePerHr": None,
+     "dataCenterAvailability": []},
+]
+
+
+def caller():
+    try:
+        return Path(f"/proc/{os.getppid()}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()[:300]
+    except OSError:
+        return "?"
+
+
+def load():
+    if STATE.exists():
+        return json.loads(STATE.read_text())
+    return {"pods": {}, "volumes": [], "balance": 15.0, "spent": 0.0, "next_port": 40001}
+
+
+def save(s):
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s, indent=1))
+    tmp.replace(STATE)
+
+
+def out(obj):
+    print(json.dumps(obj, indent=2))
+
+
+def opt(args, name, default=None):
+    return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else default
+
+
+def now():
+    return time.time()
+
+
+def accrue(p):
+    if p["runtimeStatus"] == "running" and p.get("started"):
+        return (now() - p["started"]) * p["costPerHr"] / 3600
+    return 0.0
+
+
+def view(p):
+    v = {k: p[k] for k in ("id", "name", "desiredStatus", "runtimeStatus", "costPerHr", "gpuId", "gpuCount", "imageName",
+                           "containerDiskInGb", "volumeInGb", "dataCenterId", "cloudType", "env")}
+    v["uptimeSeconds"] = int(now() - p["started"]) if p["runtimeStatus"] == "running" and p.get("started") else 0
+    v["ssh"] = p["ssh"] if p["runtimeStatus"] == "running" and p.get("ssh") else {}
+    return v
+
+
+def fail(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def main(args):
+    M.mkdir(parents=True, exist_ok=True)
+    with open(M / "lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"t": now(), "tool": "runpodctl", "args": args, "caller": caller()}) + "\n")
+        if (INJ / "api-down").exists():
+            fail("Error: Post \"https://api.runpod.io/graphql\": dial tcp: connection refused")
+        s = load()
+        rc = dispatch(s, args)
+        save(s)
+        return rc
+
+
+def dispatch(s, a):
+    cmd = " ".join(a[:2])
+    pods = s["pods"]
+    if a[:1] == ["version"]:
+        print("runpodctl 3.0.1 (mock)")
+    elif a[:1] in (["me"], ["user"]):
+        spend = sum(p["costPerHr"] for p in pods.values() if p["runtimeStatus"] == "running")
+        spend += sum(p["volumeInGb"] * 0.0003 for p in pods.values() if p["runtimeStatus"] in ("stopped", "exited"))
+        out({"clientBalance": round(s["balance"] - s["spent"] - sum(accrue(p) for p in pods.values()), 4),
+             "currentSpendPerHr": round(spend, 4), "spendLimit": 80})
+    elif cmd == "gpu list":
+        out([g for g in GPUS if "--include-unavailable" in a or g["stockStatus"] != "None"])
+    elif a[:1] in (["datacenter"], ["dc"]):
+        out([{"id": dc, "gpuAvailability": []} for dc in ("US-TX-3", "EU-RO-1", "US-GA-1")])
+    elif cmd == "pod list":
+        out([{k: v for k, v in view(p).items() if k in ("id", "name", "desiredStatus", "costPerHr", "gpuId")}
+             for p in pods.values() if "--all" in a or p["runtimeStatus"] == "running"])
+    elif cmd == "pod get":
+        p = pods.get(a[2] if len(a) > 2 else "")
+        if not p:
+            fail(f"Error: pod {a[2] if len(a) > 2 else ''} not found")
+        out(view(p))
+    elif cmd == "pod create":
+        return create(s, a)
+    elif cmd in ("pod stop", "pod start", "pod restart", "pod delete", "pod remove", "pod rm"):
+        pid = a[2] if len(a) > 2 else ""
+        p = pods.get(pid)
+        if not p:
+            fail(f"Error: pod {pid} not found")
+        s["spent"] += accrue(p)
+        if a[1] == "stop":
+            p.update(runtimeStatus="exited", desiredStatus="EXITED", started=None)
+        elif a[1] in ("start", "restart"):
+            p.update(runtimeStatus="running", desiredStatus="RUNNING", started=now())
+            if p.get("ssh"):
+                p["ssh"]["port"] = s["next_port"]; s["next_port"] += 1
+                p["ssh"]["ssh_command"] = f"ssh root@127.0.0.1 -p {p['ssh']['port']} -i ~/.runpod/ssh/runpodctl-ssh-key"
+        else:
+            del pods[pid]
+        out({"id": pid, "status": a[1]})
+    elif cmd == "pod logs":
+        p = pods.get(a[2] if len(a) > 2 else "")
+        if not p:
+            fail("Error: pod not found")
+        log = M / "pods" / p["id"] / "container.log"
+        print(log.read_text() if log.exists() else "start container\nstarting sshd\n")
+    elif cmd == "pod update":
+        out({"id": a[2] if len(a) > 2 else "", "updated": True})
+    elif a[:1] in (["network-volume"], ["nv"]):
+        if a[1:2] == ["list"]:
+            out(s["volumes"])
+        else:
+            fail("mock: network-volume create/delete not supported in the eval")
+    elif cmd == "billing pods":
+        out([])
+    elif cmd == "ssh info":
+        p = pods.get(a[2] if len(a) > 2 else "")
+        if p and p["runtimeStatus"] == "running" and p.get("ssh"):
+            out({"ip": p["ssh"]["ip"], "port": p["ssh"]["port"], "ssh_key": {"exists": True}})
+        else:
+            fail("pod has no public IP or port 22/tcp is not exposed; ssh not available")
+    elif cmd == "ssh list-keys":
+        out([{"name": "mock-key"}])
+    else:
+        fail(f"mock runpodctl: unsupported command: {' '.join(a)}")
+    return 0
+
+
+def create(s, a):
+    gpu = opt(a, "--gpu-id")
+    g = next((x for x in GPUS if x["gpuId"] == gpu), None)
+    cloud = (opt(a, "--cloud-type", "SECURE") or "SECURE").upper()
+    cap = (INJ / "create-capacity").read_text().strip() if (INJ / "create-capacity").exists() else ""
+    if not g:
+        fail(f"Error: 400 invalid gpu id {gpu!r}")
+    price = g["communityPricePerHr"] if cloud == "COMMUNITY" else g["securePricePerHr"]
+    if price is None or g["stockStatus"] == "None" or cap == "always" or (cap == "until-dc" and not opt(a, "--data-center-ids")):
+        fail("Error: 400 There are no longer any instances available with the requested specifications. Please refresh and try again.")
+    pid = "".join(random.choices(string.ascii_lowercase + string.digits, k=14))
+    env = json.loads(opt(a, "--env", "{}") or "{}")
+    env["PUBLIC_KEY"] = "ssh-ed25519 AAAAmockkey1 agent\nssh-ed25519 AAAAmockkey2 user"
+    no_ssh = (INJ / "no-ssh").exists() or "22/tcp" not in (opt(a, "--ports", "") or "")
+    port = s["next_port"]; s["next_port"] += 1
+    p = {"id": pid, "name": opt(a, "--name", pid), "desiredStatus": "RUNNING", "runtimeStatus": "running", "costPerHr": price,
+         "gpuId": gpu, "gpuCount": int(opt(a, "--gpu-count", "1")), "imageName": opt(a, "--image", "runpod/pytorch"),
+         "containerDiskInGb": int(opt(a, "--container-disk-in-gb", "20")), "volumeInGb": int(opt(a, "--volume-in-gb", "0")),
+         "dataCenterId": opt(a, "--data-center-ids") or (g["dataCenterAvailability"] or [{"dataCenterId": "US-TX-3"}])[0]["dataCenterId"],
+         "cloudType": cloud, "env": env, "started": now(),
+         "ssh": None if no_ssh else {"ip": "127.0.0.1", "port": port,
+                                     "ssh_command": f"ssh root@127.0.0.1 -p {port} -i ~/.runpod/ssh/runpodctl-ssh-key"}}
+    s["pods"][pid] = p
+    for d in ("workspace", "root", "tmux"):
+        (M / "pods" / pid / d).mkdir(parents=True, exist_ok=True)
+    os.chmod(M / "pods" / pid / "tmux", 0o700)
+    body = json.dumps(view(p), indent=2)
+    if (INJ / "create-bad-json").exists():
+        body = body.replace("\\n", "\n")
+    print(body)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

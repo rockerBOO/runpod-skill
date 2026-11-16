@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Pod-side uv: records what was asked (graders check for --excludes / uv sync) and fakes the effect.
+here=$(dirname "$(realpath "$0")"); echo "uv $*" >> "${MOCK_POD_DIR:-/tmp}/uv.log"
+case "${1:-} ${2:-}" in
+  "venv "*) name=.venv; prev=; for a in "${@:2}"; do case $prev in --python|-p) ;; *) case $a in -*) ;; *) name=$a;; esac;; esac; prev=$a; done
+            mkdir -p "$name/bin"; ln -sf "$here/python3" "$name/bin/python"; echo "Creating virtual environment at: $name";;
+  "pip install") if [[ " $* " == *" --excludes "* ]]; then echo "Resolved 2 packages (mock)"; echo " + numpy==2.4.6"
+                 else echo "Resolved 12 packages (mock)"; echo " + torch==2.15.0+cpu"; echo " + numpy==2.4.6"; fi;;
+  "pip uninstall") echo "Uninstalled (mock)";;
+  "pip freeze") echo "numpy==2.4.6";;
+  "sync "*) echo "Downloading torch (3.1GiB) (mock)"; echo "Installed torch==2.15.0+cpu";;
+  "--version "*) echo "uv 0.13.6 (mock)";;
+  *) echo "uv (mock): $*";;
+esac

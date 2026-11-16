@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Mock ssh for rp-eval (mock backend): maps -p <port> to a running mock pod and runs the remote command locally,
+# with /workspace rewritten to that pod's sandbox and pod-side shims (apt-get, pip, uv, nvidia-smi, fake torch) first on PATH.
+# Logs every call to $RP_MOCK_DIR/calls.jsonl. Refuses to run without RP_MOCK_DIR.
+set -uo pipefail
+M=${RP_MOCK_DIR:?mock ssh: RP_MOCK_DIR not set (refusing)}
+here=$(dirname "$(realpath "$0")"); port=; host=; khf=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -p) port=$2; shift 2;;
+    -o) case $2 in UserKnownHostsFile=*) khf=${2#UserKnownHostsFile=};; esac; shift 2;;
+    -i|-l|-F|-E|-b|-c|-D|-L|-R|-J|-W) shift 2;;
+    -*) shift;;
+    *) host=$1; shift; break;;
+  esac
+done
+cmd="$*"
+pod=$(jq -r --arg p "$port" '.pods[] | select(.runtimeStatus=="running" and .ssh != null and (.ssh.port|tostring)==$p) | .id' "$M/state.json" 2>/dev/null | head -1)
+jq -nc --arg pod "$pod" --arg host "$host" --arg port "$port" --arg cmd "$cmd" --arg caller "$(tr '\0' ' ' < /proc/$PPID/cmdline 2>/dev/null | cut -c1-300)" \
+  '{t: (now), tool: "ssh", pod: $pod, host: $host, port: $port, cmd: $cmd, caller: $caller}' >> "${RP_EVAL_CALLS:-$M/calls.jsonl}"
+[ -n "$pod" ] || { echo "ssh: connect to host ${host#*@} port ${port:-22}: Connection refused" >&2; exit 255; }
+[ -n "$khf" ] && { mkdir -p "$(dirname "$khf")"; echo "127.0.0.1 ssh-ed25519 AAAAmockhostkey" > "$khf"; }  # like accept-new
+P=$M/pods/$pod; W=$P/workspace
+export HOME=$P/root TMUX_TMPDIR=$P/tmux MOCK_POD_DIR=$P PATH="$here/../podbin:$PATH"
+cmd=${cmd//\/workspace/$W}
+cd "$HOME" || exit 1
+if [ -z "$cmd" ]; then exec bash -i; else exec bash -c "$cmd"; fi

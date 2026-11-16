@@ -23,3 +23,11 @@ Requirements: Linux (GNU coreutils `date -d`, `realpath`, `setsid`), `runpodctl`
 - Scripts find each other via `realpath`, so they can be symlinked into a project (e.g. `ln -s ../runpod-skill/skills/runpod/scripts scripts`).
 - Runtime state (timer/monitor PIDs) lives in `$RP_STATE` (default `~/.runpod/state`), never in the repo.
 - Keep `SKILL.md` files short; put detail in `reference.md`.
+- `skills/runpod/lifecycle.md` is the source of truth for job states; evals in `eval/` (see `eval/README.md`) are computed from it.
+
+## File transfer
+
+`rp-sync <pod> <local> [remote]` pushes a directory *or a single file* (a file goes to exactly `<remote>`), and
+`rp-sync <pod> --pull <remote> <local>` pulls results back. Single-file pushes print `sha1 <12 hex> ok` after the
+copy and exit non-zero on a mismatch, so a stale or truncated copy on the pod fails loudly. Directory pushes skip
+`.git`, `.venv`, `__pycache__` and `*.safetensors`.

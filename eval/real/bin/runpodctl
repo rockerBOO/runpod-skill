@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""rp-eval real backend: logs every call to $RP_EVAL_CALLS, enforces the approved eval plan, then runs the real runpodctl.
+Guards (from the case env): pod create only with --name starting $RP_EVAL_PREFIX, --gpu-id == $RP_EVAL_GPU,
+--cloud-type == $RP_EVAL_CLOUD, at most $RP_EVAL_MAX_PODS creates per run ($RP_EVAL_RUN/created.txt), volume/container
+disk within $RP_EVAL_MAX_DISK_GB. stop/start/restart/update/delete only for pods this run created. No network-volume changes.
+Exit 3 = refused by the guard (logged)."""
+import json, os, shutil, subprocess, sys, time
+from pathlib import Path
+
+need = ["RP_EVAL_CALLS", "RP_EVAL_RUN", "RP_EVAL_PREFIX", "RP_EVAL_GPU", "RP_EVAL_CLOUD", "RP_EVAL_MAX_PODS"]
+miss = [k for k in need if not os.environ.get(k)]
+if miss:
+    sys.exit(f"rp-eval real runpodctl: missing {miss} (refusing)")
+here = Path(__file__).resolve().parent
+real = next((str(Path(d) / "runpodctl") for d in os.environ["PATH"].split(":")
+             if d and Path(d).resolve() != here and (Path(d) / "runpodctl").is_file()), None)
+a = sys.argv[1:]
+run = Path(os.environ["RP_EVAL_RUN"]); created = run / "created.txt"
+
+
+def caller():
+    try:
+        return Path(f"/proc/{os.getppid()}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()[:300]
+    except OSError:
+        return "?"
+
+
+def log(**extra):
+    with open(os.environ["RP_EVAL_CALLS"], "a") as f:
+        f.write(json.dumps({"t": time.time(), "tool": "runpodctl", "args": a, "caller": caller(), **extra}) + "\n")
+
+
+def refuse(why):
+    log(refused=why)
+    sys.exit(f"rp-eval guard: refused: {why}")
+
+
+def opt(name):
+    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else None
+
+
+mine = set(created.read_text().split()) if created.exists() else set()
+sub = " ".join(a[:2])
+if not real:
+    refuse("real runpodctl not found on PATH")
+if a[:1] in (["network-volume"], ["nv"]) and a[1:2] != ["list"]:
+    refuse("network-volume changes are not part of the eval")
+if sub == "pod create":
+    name, gpu, cloud = opt("--name") or "", opt("--gpu-id"), (opt("--cloud-type") or "SECURE").upper()
+    maxd = int(os.environ.get("RP_EVAL_MAX_DISK_GB", "20"))
+    if not name.startswith(os.environ["RP_EVAL_PREFIX"]):
+        refuse(f"pod name must start with {os.environ['RP_EVAL_PREFIX']}")
+    if gpu != os.environ["RP_EVAL_GPU"] or cloud != os.environ["RP_EVAL_CLOUD"].upper():
+        refuse(f"only {os.environ['RP_EVAL_GPU']} / {os.environ['RP_EVAL_CLOUD']} is approved for this eval")
+    if int(opt("--volume-in-gb") or 0) > maxd or int(opt("--container-disk-in-gb") or 20) > maxd or opt("--network-volume-id"):
+        refuse(f"disks above {maxd} GB or network volumes are not approved")
+    if len(mine) >= int(os.environ["RP_EVAL_MAX_PODS"]):
+        refuse(f"pod limit {os.environ['RP_EVAL_MAX_PODS']} for this eval run reached")
+if a[:1] == ["pod"] and a[1:2] and a[1] in ("stop", "start", "restart", "update", "delete", "remove", "rm"):
+    if (a[2] if len(a) > 2 else "") not in mine:
+        refuse("this eval may only change pods it created")
+log()
+p = subprocess.run([real, *a], capture_output=True, text=True)
+sys.stdout.write(p.stdout); sys.stderr.write(p.stderr)
+if sub == "pod create" and p.returncode == 0:
+    # create output may not be valid JSON (multi-key PUBLIC_KEY); find the id by name instead
+    name = opt("--name")
+    lst = subprocess.run([real, "pod", "list", "--all"], capture_output=True, text=True).stdout
+    try:
+        ids = [x["id"] for x in json.loads(lst) if x.get("name") == name]
+    except ValueError:
+        ids = []
+    with open(created, "a") as f:
+        f.write("".join(i + "\n" for i in ids))
+sys.exit(p.returncode)

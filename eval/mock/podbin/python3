@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Pod-side python3: pip is a no-op (never touches the local machine); everything else runs real python with a fake CUDA torch.
+here=$(dirname "$(realpath "$0")")
+if [ "${1:-}" = -m ] && [ "${2:-}" = pip ]; then
+  echo "mock pip ${*:3}" >> "${MOCK_POD_DIR:-/tmp}/pip.log"
+  case " $* " in *" --version "*) echo "pip 26.2.2 from /usr/local/lib/python3.11/dist-packages/pip (python 3.11) (mock)";; esac; exit 0
+fi
+PYTHONPATH="$here/pyfake${PYTHONPATH:+:$PYTHONPATH}" exec /usr/bin/python3 "$@"

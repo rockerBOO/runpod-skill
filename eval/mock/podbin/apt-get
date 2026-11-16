@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+echo "mock apt-get $*" >> "${MOCK_POD_DIR:-/tmp}/apt.log"; exit 0

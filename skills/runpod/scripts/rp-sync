@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Usage: rp-sync <pod-id> <local-dir-or-file> [remote-path=/workspace/<basename>] [extra rsync args...]
-# A directory is synced as a directory; a single file is copied to exactly <remote-path> (a file path).
+# A directory is synced as a directory; a single file is copied to exactly <remote-path> (a file path) and its
+# sha1 is checked on the far side, so a stale or truncated copy fails loudly instead of silently.
 # Directory pushes exclude .git, .venv, __pycache__ and *.safetensors. Needs rsync on the pod:
 # the stock runpod/pytorch image lacks it, so we install it on first use.
 # Owner/group are never copied: the /workspace volume refuses chown (rsync -a exits 23 even though the files arrive).
@@ -19,6 +20,15 @@ else
   if [ -f "$src" ]; then
     ssh "${RP_SSH_OPTS[@]}" "root@$RP_HOST" "mkdir -p \"\$(dirname '$dst')\""
     rsync -rlptz --info=progress2 -e "$ssh_cmd" "$@" "$src" "root@$RP_HOST:$dst"
+    # Verify what arrived. A stale or truncated copy on the pod is the failure that actually matters here: the
+    # coordination rules ask agents to compare the pod's sha1 with their commit, so do it for them.
+    local_sha=$(sha1sum "$src" | cut -d' ' -f1)
+    remote_sha=$(ssh "${RP_SSH_OPTS[@]}" "root@$RP_HOST" "sha1sum '$dst' 2>/dev/null" | cut -d' ' -f1)
+    if [ "$local_sha" != "$remote_sha" ]; then
+      echo "rp-sync: sha1 MISMATCH for $dst (local ${local_sha:0:12}, remote ${remote_sha:-missing})" >&2
+      exit 1
+    fi
+    echo "rp-sync: sha1 ${local_sha:0:12} ok  $dst"
   else
     rsync -rlptz --info=progress2 --exclude .git --exclude .venv --exclude __pycache__ --exclude '*.safetensors' \
       -e "$ssh_cmd" "$@" "$src/" "root@$RP_HOST:$dst/"
