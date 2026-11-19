@@ -83,6 +83,60 @@ runpodctl pod get <id> | jq -r '.ssh.ssh_command'
 - `pod logs <id>` shows the boot log; first stop when SSH misbehaves. Jobs run in tmux don't appear there.
 - From zsh one-liners, `$OPTS` word-splitting breaks ssh; use bash arrays (as the scripts do).
 
+## When SSH auth or connect fails
+
+Three different failures look alike. Identify which one before changing anything:
+
+| Symptom | Cause | Move |
+|---|---|---|
+| `Permission denied (publickey)` | The pod's `authorized_keys` does not hold the key being offered | Find which key the pod actually trusts (below) |
+| `Connection refused` | No sshd yet: the container is recycling, or the port moved | Re-read `.ssh` from `pod get`, wait ~60-90s, retry |
+| `Host key verification failed` | Container recycled, host keys regenerated | Already handled by per-pod known_hosts; harmless |
+
+**The key in `~/.runpod/ssh/runpodctl-ssh-key` is not necessarily the key the pod trusts.**
+A pod created through the console, a template, or bootstrapped with the user's own key can hold a
+different one. `ssh_key.in_account: true` only describes the account, not the container's
+`authorized_keys`. `rp-ssh`/`rp-sync`/`rp-up`/`rp-timer` all honour `RP_KEY`, so pointing it at the
+right key is the whole fix:
+
+```bash
+runpodctl pod get <id> | jq 'del(.env) | .ssh | {ip, port}'        # port moves on every recycle
+for f in ~/.runpod/ssh/runpodctl-ssh-key ~/.ssh/id_*; do
+  [ -f "$f" ] && ssh-keygen -lf "$f" 2>/dev/null      # private keys print their own .pub
+  [ -f "$f.pub" ] && ssh-keygen -lf "$f.pub"
+done
+ssh -i <key> -p <port> -o BatchMode=yes -o ConnectTimeout=20 root@<ip> true   # one-shot test
+RP_KEY=<key> rp-ssh <id> true                                    # then use it everywhere
+```
+
+Ask the user which key they added if the fingerprints don't tell you; never copy a private key
+onto a pod, and never assume the failure means injection broke.
+
+**Container recycling.** Runpod can stop/remove/create a container with no error line in
+`pod logs` — only `stop container` / `remove container` / `create container` triplets. Expect: the
+SSH port changes, host keys regenerate, every tmux session and in-flight job dies, `/workspace`
+survives, and `uptimeSeconds` resets. Nothing to repair; re-read `.ssh`, log back in, relaunch.
+
+**Recycled container with no authorised key at all.** Images that rebuild `/root/.ssh/authorized_keys`
+from `$PUBLIC_KEY` (the `runpod/*` base images do) come up with an empty file when the pod's env has
+no `PUBLIC_KEY`, which is the normal case for images whose env holds only passwords:
+
+```bash
+runpodctl pod get <id> | jq '.env | keys'      # ["COMFYUI_PASSWORD", ...] and no PUBLIC_KEY
+```
+
+Fix: make the pod self-sufficient, rather than relying on create-time injection that a recycle
+discards. `pod update --env` **replaces** the whole map, so send the existing values back:
+
+```bash
+PUB=$(cat ~/.runpod/ssh/runpodctl-ssh-key.pub)
+runpodctl pod update <id> --env "{\"PUBLIC_KEY\":\"$PUB\", \"OTHER_VAR\":\"...\"}"   # keep what was there
+runpodctl pod stop <id> && runpodctl pod start <id>                                      # volume persists
+```
+
+A public key in env is safe; it is not a secret. If recycles keep happening, the image's own
+supervisor is the suspect: recreate on a plain `runpod/pytorch` image with nothing auto-starting.
+
 ## Secrets on a pod
 
 A new pod has **no** `HF_TOKEN`; its only credential is a pod-scoped `RUNPOD_API_KEY` that can't manage the pod. Tokens get onto a pod by Runpod's normal means, set up by the user: a **Runpod secret** created in the console and referenced at create (`--env '{"HF_TOKEN":"{{ RUNPOD_SECRET_<name> }}"}'`; documented for templates, unverified with `pod create`), or the user logging in on the pod themselves. Agents never copy tokens from local files to a pod; if a job needs one, ask the user to provide it.
@@ -110,7 +164,7 @@ runpodctl pod delete <id>    # destroys pod + volume. Ask first.
 | Treating `running` as SSH-ready | Poll `pod get <id> \| jq .ssh`; `ssh info` can stay null on a reachable pod |
 | Caching the SSH port | It changes on every restart; the scripts re-read it |
 | `Host key verification failed` | Runpod reuses ip:port across pods; the scripts keep known_hosts per pod in `$RP_STATE/known_hosts/` |
-| `Permission denied (publickey)` read as key-injection failure | Usually a passphrase-protected key; agents need a passphrase-less key |
+| `Permission denied (publickey)` read as key-injection failure | Usually a passphrase-protected key, or the pod trusts a *different* key than `~/.runpod/ssh/runpodctl-ssh-key` — see "When SSH auth or connect fails" |
 | On-pod watchdog / `kill 1` to cap cost | The pod-side key can't stop the pod and `kill 1` doesn't; the timer must run locally |
 | `pgrep -f`/`pkill -f <pod>` | Matches and kills the agent's own shell; use PID files in `$RP_STATE` |
 | Timer armed after `rp-up` | `rp-up` can wait ~7 min for SSH while billing; arm right after create |

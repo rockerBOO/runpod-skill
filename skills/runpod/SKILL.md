@@ -28,6 +28,7 @@ Renting costs real money and deleting is permanent, so the rules come before con
 5. `rp-timer arm <pod> <max-runtime-secs from the plan> [log]` (default log `$RP_STATE/timers/<pod>.log`; passing the run log puts stop attempts there).
 6. `rp-up <pod>`.
 7. `rp-sync` code, verify with `rp-ssh <pod> ls`; run long jobs in `tmux`, logging to `/workspace/*.log`. Python deps: **REQUIRED SUB-SKILL** runpod-python-env.
+   - `Permission denied (publickey)`? The pod may trust a different key than the default: set `RP_KEY` (all `rp-*` scripts honour it). See reference.md → When SSH auth or connect fails.
 8. While it runs: **REQUIRED SUB-SKILL** runpod-checkin.
 9. Teardown: outputs verified off-pod → user picks stop/delete → `rp-timer cancel` → `rp-status` shows nothing unexpected → report runtime and cost.
 
