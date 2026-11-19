@@ -27,6 +27,13 @@ $S/rp-timer status ; $S/rp-timer cancel <pod>
 
 Start with the Bash tool's `run_in_background` (a plain `&` never wakes the agent, so check-ins silently slip). Example: exits on done, on failure, or after a 45-min heartbeat, and removes its PID file only on done so `rp-status` doesn't warn on success:
 
+**Know what can wake you before you choose the mechanism.** A background process on the agent's own
+machine never notifies it; it is a breadcrumb trail that only pays off at the next check-in. If the
+harness offers a subagent/child-run tool whose completion wakes the session, use one as the watcher
+(a long job is a long tool call in the child). Check the harness's ceiling first: pi-subagents kills a
+child at **30 min**, and a killed watcher reports nothing at all. So give the child a self-imposed
+stop comfortably inside the ceiling (20 min) and chain another if the job outlives it.
+
 ```bash
 bash -c 'st=${RP_STATE:-$HOME/.runpod/state}/monitors; mkdir -p "$st"; pidf=$st/<name>.pid; echo $$ > "$pidf"
   while sleep 60; do
