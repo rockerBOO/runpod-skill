@@ -25,6 +25,7 @@ Renting costs real money and deleting is permanent, so the rules come before con
 2. Size the workload and compare candidates from `runpodctl gpu list`.
 3. Present the plan; wait for yes.
 4. `runpodctl pod create ... --ports "22/tcp" --volume-in-gb N --name <job>`. Its output may not be valid JSON (multi-key `PUBLIC_KEY`); get the id with `runpodctl pod list | jq -r '.[] | select(.name=="<job>") | .id'` and never fall back to printing the raw output. Capacity error → see `reference.md` (retrying the same GPU/tier/price in another datacenter is fine). Auto-mode blocks create → ask the user to run it with `! runpodctl ...`.
+   - Weights reused across pods or runs: put them on a **global volume** first from a cheap CPU pod, then create the GPU pod with it mounted (REST via `rp-api`; no `--volume-in-gb`, so `/workspace` is wiped on stop). See `reference.md` → Global volumes.
 5. `rp-timer arm <pod> <max-runtime-secs from the plan> [log]` (default log `$RP_STATE/timers/<pod>.log`; passing the run log puts stop attempts there).
 6. `rp-up <pod>`.
 7. `rp-sync` code, verify with `rp-ssh <pod> ls`; run long jobs in `tmux`, logging to `/workspace/*.log`. Python deps: **REQUIRED SUB-SKILL** runpod-python-env.
@@ -54,6 +55,7 @@ Outputs go to:  <HF repo / path>   Teardown: <stop|delete> after user confirms
 | `rp-up <pod>` | Wait for SSH; install tmux/rsync/git/uv (nothing else into the image's Python) |
 | `rp-ssh <pod> [cmd]` | Shell or one-off command (stdin passes through) |
 | `rp-sync <pod> <local> [remote]` / `--pull <remote> <local>` | rsync; dir pushes skip `.git .venv __pycache__ *.safetensors` |
+| `rp-api METHOD PATH [JSON]` | REST v2 call for what `runpodctl` lacks (global volumes, pods with `mounts.global`); never prints the key |
 | `rp-status` | Pods, timers, monitors, volumes, money; exit 1 = warnings, 2 = API unreadable |
 | `rp-logs <pod> [file\|--tmux\|--container]` | For humans (never returns). Agents: `rp-ssh <pod> 'tail -n 50 <log>'` |
 

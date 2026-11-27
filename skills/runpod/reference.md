@@ -137,6 +137,29 @@ runpodctl pod stop <id> && runpodctl pod start <id>                             
 A public key in env is safe; it is not a secret. If recycles keep happening, the image's own
 supervisor is the suspect: recreate on a plain `runpod/pytorch` image with nothing auto-starting.
 
+## Global volumes (model files for any datacenter)
+
+A global volume is object-backed storage with no size and no datacenter: it mounts on a pod wherever the GPU has stock, so weights are downloaded once instead of on every paid GPU pod. `runpodctl` 3.0.1 has no flag for it; use REST v2 (`scripts/rp-api METHOD PATH [JSON]`, which reads the key from `~/.runpod/config.toml` without printing it) or the Runpod MCP server (`create-global-volume`, `create-pod`). Docs: https://docs.runpod.io/storage/globalvolume/overview.md
+
+```bash
+rp-api GET /global-volumes                                   # reuse one before creating (accounts are capped)
+rp-api POST /global-volumes '{"name":"models"}'              # name only; keep the id
+# fill pod: CPU, about $0.12/hr. GPU pod: replace "cpu" with "gpu":{"id":"NVIDIA B200","count":1}
+rp-api POST /pods '{"name":"gv-fill","image":"runpod/base:1.0.2-ubuntu2204","cpu":{"id":"cpu3c","vcpuCount":4},
+  "disk":20,"ports":["22/tcp"],"startSsh":true,
+  "mounts":{"global":[{"volumeId":"<id>","path":"/workspace-global"}]}}'
+```
+Pods created this way show up in `runpodctl pod list`, and `rp-timer`, `rp-up`, `rp-ssh`, `rp-sync` work on them. Arm the timer as for any pod.
+
+- **Use it for read-mostly files** (weights, starting LoRAs, cached datasets, run configs). Not for checkpoints or anything write-heavy: no file locking, no atomic rename, no hard links, no permission bits, last write wins, and changes made after a pod starts may not be visible in it. Fill first, start the GPU pod after.
+- **A pod with a global volume cannot also have a pod volume disk** (`--volume-in-gb`): the create is answered 400. So `/workspace` on that pod is the container disk and is **wiped on stop**. Size `disk` for models + outputs, pull outputs off the pod as they are produced, and treat stop as losing everything on the pod. (A network volume can be combined with a global volume.)
+- **Always set `path`** (`/workspace-global`) and read it back; defaults differ by route (console: `/workspace`).
+- **Fill with `hf download`, not `curl`.** Measured 2026-11-26 on a `cpu3c` pod: `hf download --local-dir /workspace-global/...` (Xet, `uv tool install "huggingface_hub[hf_xet]"`, `HF_XET_HIGH_PERFORMANCE=1`) about 90-115 MB/s and it worked directly on the volume; `curl` from the same repo 36 MB/s. `mv` on the volume works but is a server-side copy (19 GB took about 2 min). Never run two writers on one path.
+- **Verify the fill**: `sha256sum` against the Hub's `x-linked-etag` header (`curl -sIL <resolve url>`).
+- **On the GPU pod, copy from the volume to local disk first**, files in parallel, then train from local paths. Measured on a B200 host: 30 GB in 81 s (about 365 MB/s, 4 files in parallel), against 5-12 min of image pull plus about 7 min of Hub download before. Small files are slow: 880 files / 1.3 GB took 95 s, so tar a dataset before putting it on the volume. Reads on the CPU fill pod were about 105 MB/s.
+- **Billing**: stored data plus requests (writes/lists $0.005 per 1,000, reads $0.0005 per 1,000); check the console for the current storage rate and any free allowance. Deleted 15 days after the balance reaches $0. Delete is refused (409) while any pod, stopped ones included, mounts it; delete fill pods rather than stopping them (ask first, rule 3).
+- `rp-status` does not list global volumes yet: check `rp-api GET /global-volumes` at teardown and report it with what still bills.
+
 ## Secrets on a pod
 
 A new pod has **no** `HF_TOKEN`; its only credential is a pod-scoped `RUNPOD_API_KEY` that can't manage the pod. Tokens get onto a pod by Runpod's normal means, set up by the user: a **Runpod secret** created in the console and referenced at create (`--env '{"HF_TOKEN":"{{ RUNPOD_SECRET_<name> }}"}'`; documented for templates, unverified with `pod create`), or the user logging in on the pod themselves. Agents never copy tokens from local files to a pod; if a job needs one, ask the user to provide it.
@@ -170,4 +193,6 @@ runpodctl pod delete <id>    # destroys pod + volume. Ask first.
 | Timer armed after `rp-up` | `rp-up` can wait ~7 min for SSH while billing; arm right after create |
 | `uv sync` / `pip install` on the pod | Pulls a CPU torch; see runpod-python-env |
 | Raw `runpodctl pod get` in logs | Prints `env` (secrets); filter with `jq 'del(.env)'` |
+| Stopping a pod that mounts a global volume, expecting `/workspace` to survive | That pod has no volume disk; `/workspace` is the container disk and stop wipes it. Pull outputs first |
+| `curl`/`wget` for Hub weights | `hf download` (Xet) measured about 3x faster |
 | "Stop it" taken as delete | Ask which: stop keeps (and bills) the volume, delete destroys it |
