@@ -6,7 +6,14 @@
 # the stock runpod/pytorch image lacks it, so we install it on first use.
 # Owner/group are never copied: the /workspace volume refuses chown (rsync -a exits 23 even though the files arrive).
 # Pull results back:  rp-sync <pod-id> --pull <remote-path> <local-path>   (local files get default permissions)
+# The pod id comes FIRST in both forms; --pull is the second argument. Passing --pull first used to fall
+# through to the push branch and rsync a path named after the pod id -- a silent wrong action, so it is
+# rejected loudly instead. Guarded by tests/rp-sync.test.sh.
 set -euo pipefail
+if [ "${1:-}" = "--pull" ]; then
+  echo "rp-sync: --pull comes after the pod id: rp-sync <pod-id> --pull <remote-path> <local-path>" >&2
+  exit 2
+fi
 . "$(dirname "$(realpath "$0")")/_rp_conn.sh"
 pod=${1:-}; shift || true
 rp_resolve "$pod"

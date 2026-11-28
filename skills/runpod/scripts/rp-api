@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# rp-api METHOD PATH [JSON]  -> Runpod REST v2 call (https://api.runpod.io/v2). Reads the key from
+# ~/.runpod/config.toml; never prints it. Pod responses can carry `env`: pipe through jq 'del(.env)' before showing.
+set -euo pipefail
+KEY=$(sed -n -E 's/^apikey *= *"?([^"]*)"?$/\1/p' ~/.runpod/config.toml)
+args=(-sS -X "$1" "https://api.runpod.io/v2$2" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -w '\nHTTP %{http_code}\n')
+[ $# -ge 3 ] && args+=(-d "$3")
+curl "${args[@]}"
